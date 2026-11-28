@@ -1645,6 +1645,8 @@
           goodFound++;
           if (goodFound >= minGood) break;
         }
+        // Brief yield between StyleGAN2 candidates so the shared GPU stays free for smooth 60 FPS WebGL2 frames
+        if (attempt + 1 < maxAttempts) await new Promise((r) => setTimeout(r, 16));
       }
 
       const chosenTint = WORKER_EYE_PALETTE[eyeColorPresetIdx % WORKER_EYE_PALETTE.length];
@@ -3064,101 +3066,52 @@
             wander * 0.00018
           ) * edgeMask;
 
-          // 1b. Eye & mouth brush streaks disabled
-          vec2 swipeVel = vec2(0.0);
-          float swipeStrength = 0.0;
-          float activeBristle = 0.5;
-          float pastEyeMask = 0.0;
-          float pastMouthMask = 0.0;
-          float wetDarkDeposit = 0.0;
-
           float dtScale = clamp(u_dt * 60.0, 0.75, 4.0);
-          swipeVel *= dtScale;
-
-          float basePrevLum = dot(clamp(texture(u_feedback, v_uv).rgb * 0.5 + 0.5, 0.0, 1.0), vec3(0.299, 0.587, 0.114));
-          float streakFadeMask = max(pastEyeMask, pastMouthMask);
-          float smearFreeze = clamp(max(swipeStrength, streakFadeMask), 0.0, 1.0);
-
           float interiorCrisp = mix(0.18, 1.0, smoothstep(0.62, 0.96, r));
           float flowAmp = (u_flow_scale + u_tension * 0.002) * interiorCrisp * (1.0 + edgeMask * u_edge_curl * 0.75);
           vec2 flow = (curl * 0.72 + grad * 0.28) * flowAmp + smokeVel;
-          flow *= (1.0 - clamp(smearFreeze * 0.94, 0.0, 0.94));
           flow += curl * (0.0020 * tearInk);
           flow.y -= 0.0022 * (0.45 * tearInk + 0.65 * tearBead);
 
-          // Uniform pigment transport preserving exact portrait paint colors along smeared streaks
-          vec2 advectedUV = clamp(v_uv - flow - swipeVel, 0.001, 0.999);
-          vec4 prevFrame4 = texture(u_feedback, advectedUV);
-          vec3 prevFrame = prevFrame4.rgb;
-          float prevSmoke = prevFrame4.a;
+          // Uniform pigment transport preserving exact portrait paint colors
+          vec2 advectedUV = clamp(v_uv - flow, 0.001, 0.999);
+          vec3 prevFrame = texture(u_feedback, advectedUV).rgb;
 
-          // Along-stroke wet-paint bristle cohesion + dark wet ink deposit across both eyes
-          if (swipeStrength > 0.01) {
-            vec2 stepBack = clamp(swipeVel, vec2(-0.024), vec2(0.024));
-            vec3 trailA = texture(u_feedback, clamp(advectedUV - stepBack * 0.65, 0.001, 0.999)).rgb;
-            vec3 trailB = texture(u_feedback, clamp(advectedUV - stepBack * 1.45, 0.001, 0.999)).rgb;
-            vec3 wetDrag = 0.56 * prevFrame + 0.28 * trailA + 0.16 * trailB;
-            prevFrame = mix(prevFrame, wetDrag, clamp(swipeStrength * 0.88, 0.0, 0.88));
-            if (wetDarkDeposit > 0.002) {
-              // Rich dark wet burnt-umber / charcoal oil paint so bristle texture stays clearly legible
-              vec3 wetDarkInk = vec3(-0.48, -0.60, -0.64);
-              float inkAlpha = clamp(wetDarkDeposit * 0.78 * dtScale, 0.0, 0.92);
-              prevFrame = mix(prevFrame, wetDarkInk, inkAlpha);
-            }
+          // Gentle cross-flow color blend pulling portrait tones into fine edge wisps (only evaluated in outer driftZone)
+          if (driftZone > 0.004) {
+            vec2 diffOff = vec2(-flow.y, flow.x) * 0.85 + vec2(0.0007, 0.0007) * driftZone;
+            vec3 diffuseA = texture(u_feedback, clamp(advectedUV + diffOff, 0.001, 0.999)).rgb;
+            vec3 diffuseB = texture(u_feedback, clamp(advectedUV - diffOff, 0.001, 0.999)).rgb;
+            vec3 innerColorA = texture(u_feedback, clamp(advectedUV - outDir * 0.004, 0.001, 0.999)).rgb;
+            vec3 innerColorB = texture(u_feedback, clamp(advectedUV - outDir * 0.008, 0.001, 0.999)).rgb;
+            vec3 blendedPortraitCol = mix(innerColorA, innerColorB, 0.40);
+            vec3 diffuseAvg = 0.62 * prevFrame + 0.19 * diffuseA + 0.19 * diffuseB;
+            prevFrame = mix(prevFrame, mix(diffuseAvg, blendedPortraitCol, 0.24 * edgeMask), driftZone * 0.36);
           }
 
-          // Gentle cross-flow color blend pulling portrait tones into fine edge wisps
-          vec2 diffOff = vec2(-flow.y, flow.x) * 0.85 + vec2(0.0007, 0.0007) * driftZone;
-          vec4 diffuseA = texture(u_feedback, clamp(advectedUV + diffOff, 0.001, 0.999));
-          vec4 diffuseB = texture(u_feedback, clamp(advectedUV - diffOff, 0.001, 0.999));
-          vec3 innerColorA = texture(u_feedback, clamp(advectedUV - outDir * 0.004, 0.001, 0.999)).rgb;
-          vec3 innerColorB = texture(u_feedback, clamp(advectedUV - outDir * 0.008, 0.001, 0.999)).rgb;
-          vec3 blendedPortraitCol = mix(innerColorA, innerColorB, 0.40);
-          vec4 diffuseAvg = 0.62 * prevFrame4 + 0.19 * diffuseA + 0.19 * diffuseB;
-          prevFrame = mix(prevFrame, mix(diffuseAvg.rgb, blendedPortraitCol, 0.24 * edgeMask), driftZone * 0.36 * (1.0 - smearFreeze));
-          prevSmoke = mix(prevSmoke, diffuseAvg.a, driftZone * 0.35 * (1.0 - smearFreeze));
-
           // 2. Dry-brush streaks right at the portrait rim + tear bleed
-          vec2 dStreak = (v_uv.y < 0.42)
-            ? vec2(0.0, 0.0075)
-            : vec2(sign(v_uv.x - 0.5) * -0.0065, 0.0020);
-          vec3 streakA = texture(u_feedback, clamp(v_uv + dStreak, 0.001, 0.999)).rgb;
-          vec3 streakB = texture(u_feedback, clamp(v_uv + dStreak * 2.2, 0.001, 0.999)).rgb;
-          float ridgeGate = smoothstep(0.04, 0.28, length(grad));
-          float streakWeight = edgeMask * (1.0 - 0.85 * driftZone) * u_brush_streak * (0.35 + 0.65 * ridgeGate) * (1.0 - smearFreeze);
-          vec3 brushedPrev = mix(prevFrame, max(prevFrame, (streakA * 0.65 + streakB * 0.35)), streakWeight);
+          vec3 brushedPrev = prevFrame;
+          if (edgeMask > 0.004) {
+            vec2 dStreak = (v_uv.y < 0.42)
+              ? vec2(0.0, 0.0075)
+              : vec2(sign(v_uv.x - 0.5) * -0.0065, 0.0020);
+            vec3 streakA = texture(u_feedback, clamp(v_uv + dStreak, 0.001, 0.999)).rgb;
+            vec3 streakB = texture(u_feedback, clamp(v_uv + dStreak * 2.2, 0.001, 0.999)).rgb;
+            float ridgeGate = smoothstep(0.04, 0.28, length(grad));
+            float streakWeight = edgeMask * (1.0 - 0.85 * driftZone) * u_brush_streak * (0.35 + 0.65 * ridgeGate);
+            brushedPrev = mix(prevFrame, max(prevFrame, (streakA * 0.65 + streakB * 0.35)), streakWeight);
+          }
           if (tearInk > 0.001) {
             vec3 tearSmear = 0.5 * texture(u_feedback, clamp(advectedUV + vec2(0.0014, 0.0045), 0.001, 0.999)).rgb
                            + 0.5 * texture(u_feedback, clamp(advectedUV + vec2(-0.0014, 0.0025), 0.001, 0.999)).rgb;
             brushedPrev = mix(brushedPrev, mix(brushedPrev, tearSmear, 0.42), clamp(tearInk * 0.85, 0.0, 1.0));
           }
 
-          // Whisper-thin smoke seed & rapid close dissipation around 360° perimeter
-          float prevLum = dot(clamp(prevFrame * 0.5 + 0.5, 0.0, 1.0), vec3(0.299, 0.587, 0.114));
-          float silhouetteDrop = clamp((prevLum - nLum) * 6.0, 0.0, 1.0);
-          float edgeGrad = smoothstep(0.018, 0.11, length(grad));
-          float emitterZone = smoothstep(0.88, 1.00, rWisp) * (1.0 - smoothstep(1.06, 1.20, rWisp));
-          float filamentShape = smoothstep(0.24, 0.78, 0.45 * sC + 0.55 * fC);
-          float rimSource = emitterZone * clamp(edgeGrad * 0.80 + silhouetteDrop * 0.85, 0.0, 1.0) * smoothstep(0.042, 0.14, max(nLum, prevLum));
-          float emitSmoke = rimSource * (0.30 + 0.82 * filamentShape);
-
-          float filamentMask = smoothstep(0.26, 0.74, 0.60 * fC + 0.40 * tearFbm(v_uv * 9.0 + vec2(sin(u_time * 0.15), cos(u_time * 0.15))));
-          float smokeDecay = (0.014 + 0.022 * (1.0 - filamentMask) + 0.024 * smoothstep(1.06, 1.38, r)) * (1.0 + 0.5 * (1.0 - voidFade));
-          float carriedSmoke = prevSmoke * (1.0 - smokeDecay) * smoothstep(0.86, 0.98, r) * voidFade;
-          float outSmoke = clamp(max(carriedSmoke, emitSmoke), 0.0, 1.0);
-
-          // Hold smeared wet oil trails longer across thicker bristle crests and let completed streaks fade out over 30s
           float baseFresh = mix(u_fbo_blend, max(0.075, u_fbo_blend * (1.0 - 0.35 * clamp(u_edge_curl, 0.0, 1.3))), edgeMask);
-          float smokeHold = smoothstep(0.90, 1.06, rWisp) * smoothstep(0.04, 0.40, outSmoke) * 0.80;
-          float localFresh = mix(baseFresh, 0.024, smokeHold);
-          float smearHold = 0.0040 + 0.0055 * (1.0 - smoothstep(0.22, 0.78, activeBristle));
-          localFresh = mix(localFresh, smearHold, clamp(swipeStrength * 0.95, 0.0, 0.95));
-          // Keep the eye brush streak permanently locked (do not fade out)
-          localFresh = mix(localFresh, 0.0, clamp(streakFadeMask * (1.0 - swipeStrength), 0.0, 1.0));
-          localFresh = mix(localFresh, 0.14, clamp(tearInk * 0.45, 0.0, 1.0));
+          float localFresh = mix(baseFresh, 0.14, clamp(tearInk * 0.45, 0.0, 1.0));
           float effFresh = 1.0 - pow(max(0.0, 1.0 - localFresh), dtScale);
           vec3 blended = clamp(mix(brushedPrev, neural, effFresh), -1.0, 1.0);
-          fragColor = vec4(blended, outSmoke);
+          fragColor = vec4(blended, 1.0);
         }
       `;
 
@@ -3407,6 +3360,9 @@
         uniform float u_time;
         uniform vec3 u_cam; // x: yaw, y: pitch, z: distance
         uniform vec3 u_cam_handheld; // x: roll (rad), y: panX, z: panY
+        uniform vec4 u_cam_trig; // cy, sy, cp, sp (precomputed once per frame on CPU)
+        uniform vec4 u_cam_hh_trig; // cr, sr, aspectScale.x, aspectScale.y
+        uniform float u_focal_z_cam; // precomputed DoF iris focal Z in camera space
         uniform float u_aspect;
         uniform vec2 u_spot;
         uniform float u_gamma;
@@ -3561,21 +3517,25 @@
           float eyeballBlend = clamp(max(ebMaskL, ebMaskR), 0.0, 1.0);
 
           // Real 3D surface normal from the continuous depth state field + subtle convex eyeball sphere normal
-          float eps = 1.0 / 640.0;
-          float dL = texture(u_depth_state, a_uv - vec2(eps, 0.0)).r;
-          float dR = texture(u_depth_state, a_uv + vec2(eps, 0.0)).r;
-          float dD = texture(u_depth_state, a_uv - vec2(0.0, eps)).r;
-          float dU = texture(u_depth_state, a_uv + vec2(0.0, eps)).r;
-          vec3 dNorm = normalize(vec3((dL - dR) * 6.5, (dD - dU) * 6.5, 0.34));
-          if (eyeballBlend > 0.005) {
-            vec2 ebXY = (ebMaskL >= ebMaskR) ? ebL : ebR;
-            float ebZ = max(0.32, (ebMaskL >= ebMaskR) ? sphereL : sphereR);
-            vec3 sphereNorm = normalize(vec3(ebXY.x * 0.72, ebXY.y * 0.72, ebZ * 1.25));
-            dNorm = normalize(mix(dNorm, sphereNorm, eyeballBlend * 0.45));
+          // (Skip 4-tap depth finite-difference fetches for distant side-rain particles!)
+          vec3 dNorm = vec3(0.0, 0.0, 1.0);
+          if (!isSideRain) {
+            float eps = 1.0 / 640.0;
+            float dL = texture(u_depth_state, a_uv - vec2(eps, 0.0)).r;
+            float dR = texture(u_depth_state, a_uv + vec2(eps, 0.0)).r;
+            float dD = texture(u_depth_state, a_uv - vec2(0.0, eps)).r;
+            float dU = texture(u_depth_state, a_uv + vec2(0.0, eps)).r;
+            dNorm = normalize(vec3((dL - dR) * 6.5, (dD - dU) * 6.5, 0.34));
+            if (eyeballBlend > 0.005) {
+              vec2 ebXY = (ebMaskL >= ebMaskR) ? ebL : ebR;
+              float ebZ = max(0.32, (ebMaskL >= ebMaskR) ? sphereL : sphereR);
+              vec3 sphereNorm = normalize(vec3(ebXY.x * 0.72, ebXY.y * 0.72, ebZ * 1.25));
+              dNorm = normalize(mix(dNorm, sphereNorm, eyeballBlend * 0.45));
+            }
           }
-          vec3 keyL = normalize(vec3(-0.45, 0.52, 0.72));
+          const vec3 keyL = vec3(-0.452267, 0.522620, 0.723627);
           float ndl = max(dot(dNorm, keyL), 0.0);
-          vec3 halfV = normalize(keyL + vec3(0.0, 0.0, 1.0));
+          const vec3 halfV = vec3(-0.244956, 0.283061, 0.927323);
           float spec3d = pow(max(dot(dNorm, halfV), 0.0), 28.0);
 
           // General 3D lighting boosted 50% brighter (1.5x diffuse & specular)
@@ -3583,31 +3543,20 @@
           float curved = pow(max(stretched, 1e-4), u_gamma);
           float contrast = clamp(mix(curved, curved * curved * (3.0 - 2.0 * curved), 0.42), 0.0, 1.0);
 
-          vec3 burntUmber  = vec3(0.0);
-          vec3 venousSlate = vec3(0.1098, 0.1333, 0.1686);
-          vec3 subCrimson  = vec3(0.4314, 0.1686, 0.1373);
-          vec3 paleBone    = vec3(0.8471, 0.7961, 0.7216);
-
-          vec3 chiTone = mix(burntUmber, venousSlate, smoothstep(0.015, 0.22, contrast));
-          float fleshDrive = clamp(t.r * 0.65 + (1.0 - t.b) * 0.35, 0.0, 1.0);
-          chiTone = mix(chiTone, subCrimson, clamp(smoothstep(0.12, 0.52, fleshDrive * 0.4 + contrast * 0.6) * u_crimson, 0.0, 1.0));
-          chiTone = mix(chiTone, paleBone, smoothstep(0.58, 0.94, contrast) * u_bone);
-
+          const vec3 paleBone = vec3(0.8471, 0.7961, 0.7216);
           float safeLum = max(lum, 0.055);
-          vec3 rawHueScale = clamp(t / safeLum, vec3(0.45), vec3(1.85));
-          vec3 tintedChi = clamp(chiTone * mix(vec3(1.0), rawHueScale, 0.56), 0.0, 1.0);
-          vec3 naturalGraded = clamp(t * (contrast / safeLum), 0.0, 1.0);
-          vec3 col = naturalGraded;
+          vec3 col = clamp(t * (contrast / safeLum), 0.0, 1.0);
           // True HDR 3D specular & corneal catchlight emission (unclamped > 1.0 in RGBA16F, neutral so baked greyscale stays pure)
           float catchlightHdr = smoothstep(0.76, 0.98, lum) * (0.45 + 1.35 * eyeballBlend);
           col += vec3(0.98, 0.99, 1.0) * spec3d * 0.56 * smoothstep(0.25, 0.85, depth);
           col += vec3(1.0, 0.99, 0.98) * (catchlightHdr * 1.15);
 
           // 3D sculpted pair-of-eyes coordinates (exact 2.3:1 aspect ratio + convex spherical eyeball bulge)
+          // Recessed further into Z so the brow sits nearly level with the -0.36 baseline plane while nose/eyes sculpt forward
           vec3 pos = vec3(
             (a_uv.x - 0.5) * 2.30,
             (a_uv.y - 0.5) * 1.00,
-            (depth - 0.45) * 1.18 + eyeballBulge
+            (depth - 0.98) * 1.18 + eyeballBulge
           );
 
           // Apply 3D eyelid bulge & subtle lash-line shadow during Blink-to-Transform (Idea 1)
@@ -3667,6 +3616,7 @@
           float edgeFade = 1.0 - smoothstep(0.11, 0.32, scatterDist);
 
           // 2b.5 Constant horizontal particle rain peeling seamlessly off the left/right edges & upper/lower corners
+          float rainEnvOut = 1.0;
           if (isSideRain) {
             float sideDir = (a_uv.x < 0.5) ? -1.0 : 1.0;
             float speed = 0.06 + 0.095 * a_seed.y;
@@ -3678,15 +3628,16 @@
             pos.y += (a_uv.y - 0.50) * (0.24 * phase)
                    + (a_seed.y - 0.5) * 0.048 * phase
                    + sin(phase * 6.28318 + a_seed.x * 19.0) * 0.011 * phase;
-            pos.z += (a_seed.x - 0.5) * 0.16 * phase;
+            pos.z = mix(pos.z, -0.36, smoothstep(0.0, 0.45, phase)) + (a_seed.x - 0.5) * 0.16 * phase;
             float rainEnv = 1.0 - smoothstep(0.66, 1.0, phase);
+            rainEnvOut = rainEnv;
             float cornerLift = smoothstep(0.01, 0.22, min(a_uv.y, 1.0 - a_uv.y) + (a_seed.y - 0.5) * 0.14);
             float rainVert = mix(vertFade, cornerLift, 0.50 * vertOut * smoothstep(0.0, 0.20, phase));
             headVis = smoothstep(0.004, 0.045, lum) * rainVert * rainEnv;
             edgeFade = 1.0;
           }
 
-          // 2b.6 Vertical Pixel-Stretch / Pixel-Sort along the top & bottom edges of BOTH portrait & left/right rain
+          // 2b.6 Deeply feathered Vertical Pixel-Stretch / Pixel-Sort along top & bottom edges of portrait & side-rain
           {
             float sortSign = (pos.y >= 0.0) ? 1.0 : -1.0;
             // Fine vertical sort columns spanning the full width (portrait + left/right rain)
@@ -3696,30 +3647,50 @@
             float colR1 = float(colSeed) * (1.0 / 4294967295.0);
             float colR2 = float(colSeed2) * (1.0 / 4294967295.0);
 
-            // Organic staggered threshold along top & bottom edges (keeps eyes & mid-band 100% untouched)
-            float colThresh = 0.235 + (colR1 - 0.5) * 0.085
-                            + 0.024 * sin(sortColId * 0.11 + u_time * 0.35 + colR2 * 6.28318);
-            float sortBand = smoothstep(colThresh, colThresh + 0.16, abs(pos.y));
-            if (sortBand > 0.002) {
-              // Brightness-driven pixel sort stretching all the way to the top & bottom canvas edges
+            // Wide per-particle jittered threshold & broad feather ramp (eliminates any horizontal seam/shelf)
+            // Start slightly lower on the top side (0.115 vs 0.185) so bright brow-bone skin streams up through dark eyebrow shadows,
+            // while an elliptical eye-protection mask keeps both eyes, irises & lashes 100% crisp.
+            float baseThresh = (sortSign > 0.0) ? 0.115 : 0.185;
+            float colThresh = baseThresh + (colR1 - 0.5) * 0.095
+                            + 0.026 * sin(sortColId * 0.11 + u_time * 0.35 + colR2 * 6.28318);
+            float jitterY = abs(pos.y) + (a_seed.y - 0.5) * 0.145 + (a_seed.x - 0.5) * 0.055;
+            vec2 epL = (a_uv - pL) / vec2(0.135, 0.105);
+            vec2 epR = (a_uv - pR) / vec2(0.135, 0.105);
+            float eyeSafe = isSideRain ? 1.0 : smoothstep(0.72, 1.25, min(length(epL), length(epR)));
+            float sortBand = smoothstep(colThresh, colThresh + 0.31, jitterY) * eyeSafe;
+            // Stochastic per-particle peel-off so particles dissolve gradually into streaks instead of all at once
+            float peelMask = smoothstep(0.0, 0.58, sortBand - a_seed.x * 0.36);
+            float sortEase = sortBand * sortBand * (3.0 - 2.0 * sortBand) * peelMask;
+            if (sortEase > 0.001) {
               float lumSort = smoothstep(0.06, 0.78, lum);
-              float colLen = (0.78 + 1.10 * pow(colR1, 1.10))
+              float colLen = (0.72 + 1.12 * pow(colR1, 1.10))
                            * (0.78 + 0.22 * sin(u_time * (0.38 + 0.52 * colR2) + colR1 * 6.28318));
-              // Distribute particles evenly along the full vertical streak to the canvas edges
-              float ribbonPos = mix(a_seed.y, lumSort, 0.38);
-              float stretchY = sortBand * colLen * (0.12 + 1.05 * ribbonPos);
+              // Smooth ease-in stretch from 0.0 so inner particles drift softly before lengthening toward canvas edges
+              float ribbonPos = mix(a_seed.y, lumSort, 0.36);
+              float stretchY = sortEase * colLen * (0.04 + 1.08 * ribbonPos);
 
-              // Snap X gently toward each column centerline for crisp vertical pixel-sort streaks
+              // Align X gently into vertical columns ONLY as particles actually travel outward (zero edge snap)
               float colCenterX = (sortColId + 0.5) / 165.0;
-              float colSnap = smoothstep(0.05, 0.40, sortBand) * (0.62 + 0.32 * colR2);
-              pos.x = mix(pos.x, colCenterX, colSnap * 0.82);
+              float colSnap = smoothstep(0.04, 0.42, stretchY) * (0.58 + 0.30 * colR2);
+              pos.x = mix(pos.x, colCenterX, colSnap * 0.78);
               pos.y += sortSign * stretchY;
 
-              // Keep streaks luminous all the way to the top & bottom canvas edges with a gentle outer fade
-              float tipFade = 1.0 - smoothstep(1.05, 1.95, stretchY);
-              col = clamp(col * (1.0 + sortBand * 0.28 * lumSort), 0.0, 4.0);
-              headVis = max(headVis, smoothstep(0.015, 0.12, lum) * sortBand * tipFade * (isSideRain ? 0.70 : 0.86));
-              edgeFade = mix(edgeFade, tipFade, sortBand * 0.85);
+              // Smooth 3D height (Z) fall-off from the portrait's depth map back down to the baseline plane
+              // Prevents high-Z features like the nose bridge from extruding forward down the vertical streaks
+              float zFalloff = smoothstep(0.0, 0.34, stretchY);
+              zFalloff = zFalloff * (2.0 - zFalloff);
+              float zBaseline = -0.36 + (a_seed.x - 0.5) * 0.06;
+              pos.z = mix(pos.z, zBaseline, zFalloff);
+
+              // Long silky outer feathering into #000000; gentle dust floor on top side so dark eyebrow zones stay active
+              float tipFade = pow(1.0 - smoothstep(0.28, 1.88, stretchY), 1.35);
+              float topMist = (sortSign > 0.0) ? smoothstep(0.02, 0.22, stretchY) : 0.0;
+              float lumGate = mix(smoothstep(0.015, 0.13, lum), max(smoothstep(0.005, 0.085, lum), 0.28), topMist);
+              float streakVis = lumGate * sortEase * tipFade * rainEnvOut * (isSideRain ? 0.58 : 0.72);
+              col = max(col, vec3(0.085) * topMist * sortEase * tipFade);
+              col = clamp(col * (1.0 + sortEase * 0.14 * lumSort * tipFade), 0.0, 4.0);
+              headVis = mix(headVis, max(headVis, streakVis), sortEase);
+              edgeFade = mix(edgeFade, tipFade, sortEase * 0.78);
             }
           }
 
@@ -3882,12 +3853,12 @@
             }
           }
 
-          // Interactive 3D camera orbit, zoom & organic handheld roll/pan (defaults dead head-on: yaw=0, pitch=0, camZ=2.82)
-          float cy = cos(u_cam.x), sy = sin(u_cam.x);
-          float cp = cos(u_cam.y), sp = sin(u_cam.y);
+          // Interactive 3D camera orbit, zoom & organic handheld roll/pan (precomputed trig on CPU once/frame)
+          float cy = u_cam_trig.x, sy = u_cam_trig.y;
+          float cp = u_cam_trig.z, sp = u_cam_trig.w;
           vec3 p1 = vec3(pos.x * cy + pos.z * sy, pos.y, -pos.x * sy + pos.z * cy);
           vec3 p2 = vec3(p1.x, p1.y * cp - p1.z * sp, p1.y * sp + p1.z * cp);
-          float cr = cos(u_cam_handheld.x), sr = sin(u_cam_handheld.x);
+          float cr = u_cam_hh_trig.x, sr = u_cam_hh_trig.y;
           vec3 p3 = vec3(
             p2.x * cr - p2.y * sr + u_cam_handheld.y,
             p2.x * sr + p2.y * cr + u_cam_handheld.z,
@@ -3896,18 +3867,12 @@
 
           float camZ = max(u_cam.z, 1.10);
           float zCam = camZ - p3.z;
-          float asp = max(u_aspect, 0.1);
-          vec2 aspectScale = (asp >= 1.0) ? vec2(1.0 / asp, 1.0) : vec2(1.0, asp);
+          vec2 aspectScale = u_cam_hh_trig.zw;
           vec2 proj = (p3.xy * 2.38 * aspectScale) / max(zCam, 0.30);
           float zNdc = clamp((zCam - 0.30) / (camZ + 1.80), 0.0, 1.0) * 2.0 - 1.0;
 
-          // 3. Subtle optical Depth of Field locked 100% onto BOTH live convex irises at all times
-          float irisDepth = 0.5 * (texture(u_depth_state, pL).r + texture(u_depth_state, pR).r);
-          float irisWorldZ = (irisDepth - 0.45) * 1.18 + 0.15;
-          vec3 eyePos = vec3(0.0, 0.0, irisWorldZ);
-          vec3 e1 = vec3(eyePos.x * cy + eyePos.z * sy, eyePos.y, -eyePos.x * sy + eyePos.z * cy);
-          vec3 e2 = vec3(e1.x, e1.y * cp - e1.z * sp, e1.y * sp + e1.z * cp);
-          float focalZCam = camZ - e2.z;
+          // 3. Subtle optical Depth of Field locked 100% onto BOTH live convex irises (focal Z precomputed once/frame on CPU)
+          float focalZCam = u_focal_z_cam;
 
           // Keep both irises, pupils, catchlights & lashes 100% tack-sharp; softly defocus outer temples & brow
           vec2 irisDL = (a_uv - pL) / vec2(0.16, 0.18);
@@ -4108,16 +4073,50 @@
 
       const progChimera = createProgram(VS_QUAD, FS_CHIMERA);
       const progAdvect = createProgram(VS_QUAD, FS_ADVECTION);
-      const progGrade = createProgram(VS_QUAD, FS_GRADE);
       const progDepthSim = createProgram(VS_QUAD, FS_DEPTH_SIM);
       const progParticles = createProgram(VS_PARTICLES, FS_PARTICLES);
-      const progEmbers = createProgram(VS_EMBERS, FS_EMBERS);
       const progTrailDecay = createProgram(VS_QUAD, FS_TRAIL_DECAY);
       const progBloomThresh = createProgram(VS_QUAD, FS_BLOOM_THRESH);
       const progBloomBlur = createProgram(VS_QUAD, FS_BLOOM_BLUR);
       const progBlit = createProgram(VS_QUAD, FS_BLIT);
 
-      // Build 262,144 grid-free R2 quasirandom (blue-noise-like) particles on GPU — zero rows, columns, or Moire
+      // Cache all WebGL2 uniform locations once at startup (eliminates 87 string lookups/frame)
+      function cacheU(prog, names) {
+        const out = {};
+        for (let i = 0; i < names.length; i++) out[names[i]] = gl.getUniformLocation(prog, names[i]);
+        return out;
+      }
+      const U = {
+        chimera: cacheU(progChimera, [
+          "u_prev_chimera", "u_host", "u_d0", "u_d1", "u_d2", "u_d3", "u_critic_delta",
+          "u_spot", "u_radius", "u_critic_weight", "u_chimera_blend", "u_dt_step", "u_init",
+        ]),
+        advect: cacheU(progAdvect, [
+          "u_prev_neural", "u_curr_neural", "u_feedback", "u_blend", "u_tension",
+          "u_flow_scale", "u_fbo_blend", "u_edge_curl", "u_brush_streak",
+          "u_cursor", "u_cursor_vel", "u_mood", "u_time",
+          "u_tear_origin", "u_tear_head_y", "u_tear_alpha", "u_tear_dir",
+          "u_feature_pos", "u_feature_cycle", "u_dt", "u_tear_eyes", "u_mouth_pos",
+        ]),
+        depth: cacheU(progDepthSim, [
+          "u_prev_state", "u_d_host", "u_d0", "u_d1", "u_d2", "u_d3", "u_fbo", "u_fbo_prev",
+          "u_spot", "u_radius", "u_chimera_blend", "u_dt", "u_init",
+        ]),
+        trail: cacheU(progTrailDecay, ["u_prev_trail", "u_decay", "u_hdr_decay"]),
+        part: cacheU(progParticles, [
+          "u_fbo", "u_depth_state", "u_chimera", "u_time", "u_cam", "u_cam_handheld",
+          "u_cam_trig", "u_cam_hh_trig", "u_focal_z_cam", "u_aspect", "u_spot",
+          "u_gamma", "u_crimson", "u_bone", "u_tear_origin", "u_tear_head_y",
+          "u_tear_alpha", "u_tear_dir", "u_blink", "u_pupil_dil", "u_shed",
+          "u_pupils", "u_eye_geom_l", "u_eye_geom_r", "u_saccade", "u_cornea_only",
+          "u_iris_tint", "u_crt_static", "u_crt_burst", "u_fx", "u_frame",
+        ]),
+        bThresh: cacheU(progBloomThresh, ["u_src"]),
+        bBlur: cacheU(progBloomBlur, ["u_src", "u_dir"]),
+        blit: cacheU(progBlit, ["u_tex", "u_bloom", "u_bloom_strength", "u_grayscale", "u_hdr_headroom"]),
+      };
+
+      // Build grid-free R2 quasirandom (blue-noise-like) particles on GPU — every prefix 0..N is uniformly distributed
       const particleVao = gl.createVertexArray();
       gl.bindVertexArray(particleVao);
       const particleData = new Float32Array(PARTICLE_COUNT * 4);
@@ -4146,23 +4145,6 @@
       gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
       gl.enableVertexAttribArray(1);
       gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
-
-      // Build 1,536 orbiting 3D void ember dust motes
-      const EMBER_COUNT = 1536;
-      const emberVao = gl.createVertexArray();
-      gl.bindVertexArray(emberVao);
-      const emberData = new Float32Array(EMBER_COUNT * 4);
-      for (let i = 0; i < EMBER_COUNT; i++) {
-        emberData[i * 4 + 0] = 0.78 + 0.78 * pRand();                   // 3D shell radius around head
-        emberData[i * 4 + 1] = pRand() * Math.PI * 2.0;                 // theta0
-        emberData[i * 4 + 2] = (pRand() - 0.5) * Math.PI * 0.88;        // elevation phi0
-        emberData[i * 4 + 3] = (pRand() < 0.5 ? -1.0 : 1.0) * (0.04 + 0.11 * pRand()); // slow orbit speed
-      }
-      const emberVbo = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, emberVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, emberData, gl.STATIC_DRAW);
-      gl.enableVertexAttribArray(0);
-      gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, 0);
       gl.bindVertexArray(quadVao);
 
       function createDepthTex(w, h) {
@@ -4240,8 +4222,8 @@
       const fbo = [gl.createFramebuffer(), gl.createFramebuffer()];
       const trailTex = [createFloatTex(viewW, viewH), createFloatTex(viewW, viewH)];
       const trailFbo = [gl.createFramebuffer(), gl.createFramebuffer()];
-      let bloomW = Math.max(2, viewW >> 1);
-      let bloomH = Math.max(2, viewH >> 1);
+      let bloomW = Math.max(2, viewW >> 2);
+      let bloomH = Math.max(2, viewH >> 2);
       const bloomTex = [createFloatTex(bloomW, bloomH), createFloatTex(bloomW, bloomH)];
       const bloomFbo = [gl.createFramebuffer(), gl.createFramebuffer()];
       const depthStateTex = [createFloatTex(PARTICLE_GRID, PARTICLE_GRID), createFloatTex(PARTICLE_GRID, PARTICLE_GRID)];
@@ -4257,8 +4239,8 @@
         if (next.w === viewW && next.h === viewH) return;
         viewW = next.w;
         viewH = next.h;
-        bloomW = Math.max(2, viewW >> 1);
-        bloomH = Math.max(2, viewH >> 1);
+        bloomW = Math.max(2, viewW >> 2);
+        bloomH = Math.max(2, viewH >> 2);
         canvas.width = viewW;
         canvas.height = viewH;
         configureHdrDrawingBuffer(viewW, viewH);
@@ -4383,7 +4365,7 @@
         const dy = e.clientY - dragStartY;
         dragStartX = e.clientX;
         dragStartY = e.clientY;
-        const MAX_ORBIT_RAD = (10.0 * Math.PI) / 180.0;
+        const MAX_ORBIT_RAD = (20.0 * Math.PI) / 180.0;
         targetYaw = Math.max(-MAX_ORBIT_RAD, Math.min(MAX_ORBIT_RAD, targetYaw + dx * 0.004));
         targetPitch = Math.max(-MAX_ORBIT_RAD, Math.min(MAX_ORBIT_RAD, targetPitch + dy * 0.004));
       });
@@ -4598,7 +4580,31 @@
         }
       }
 
+      let liveIrisDepth = 0.62;
+      let smoothIrisDepth = 0.62;
+      function sampleIrisDepthFromCpu(depthBuf, pupils) {
+        if (!depthBuf || !pupils) return;
+        const sampleAt = (u, v) => {
+          const x = Math.max(0, Math.min(DEPTH_SIZE - 1, Math.round(u * (DEPTH_SIZE - 1))));
+          const y = Math.max(0, Math.min(DEPTH_SIZE - 1, Math.round((1.0 - v) * (DEPTH_SIZE - 1))));
+          return depthBuf[y * DEPTH_SIZE + x];
+        };
+        const d = 0.5 * (sampleAt(pupils[0], pupils[1]) + sampleAt(pupils[2], pupils[3]));
+        if (Number.isFinite(d)) liveIrisDepth = d;
+      }
+
+      // Pause rendering when browser tab is hidden to save GPU & battery
+      let rafId = 0;
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden && !rafId) {
+          lastRenderMs = performance.now();
+          rafId = requestAnimationFrame(render);
+        }
+      });
+
       function render(now) {
+        rafId = 0;
+        if (document.hidden) return;
         // Upload any newly generated 1024x1024 portraits & 224x224 depth maps 1:1 into host & donor slots
         while (pendingHiQueue.length > 0) {
           const item = pendingHiQueue.shift();
@@ -4612,6 +4618,7 @@
               needsDepthInit = true;
             }
             applyExactEyeGeom(item.eyeGeom, true);
+            if (item.depthBytes) { sampleIrisDepthFromCpu(item.depthBytes, livePupils); smoothIrisDepth = liveIrisDepth; }
             hasHiInit = true;
             needsChimeraInit = true;
           } else if (item.role === "seed1") {
@@ -4624,6 +4631,7 @@
               uploadDepthTex(texDepthHost, item.depthBytes);
             }
             applyExactEyeGeom(item.eyeGeom, false);
+            if (item.depthBytes) sampleIrisDepthFromCpu(item.depthBytes, livePupils);
           } else if (item.role === "seed2") {
             uploadHiTex(texDonor[2], item.bytes);
             if (item.depthBytes) uploadDepthTex(texDepthDonor[2], item.depthBytes);
@@ -4634,6 +4642,7 @@
             uploadHiTex(texHost, item.bytes);
             if (item.depthBytes) uploadDepthTex(texDepthHost, item.depthBytes);
             applyExactEyeGeom(item.eyeGeom, false);
+            if (item.depthBytes) sampleIrisDepthFromCpu(item.depthBytes, livePupils);
             // Advance to a fresh iris colour from Blue, Red, Green, Brown, Cyan, Hazel
             irisPaletteIdx = (irisPaletteIdx + 1 + Math.floor(Math.random() * (EYE_PALETTE.length - 1))) % EYE_PALETTE.length;
             // Trigger Iris Colour Shedding, Chromatic Iris Ignition (Idea 6) & simultaneous Blink on new identity arrival
@@ -4674,11 +4683,12 @@
         }
 
         if (!hasHiInit) {
-          requestAnimationFrame(render);
+          rafId = requestAnimationFrame(render);
           return;
         }
 
-        const dtSec = lastRenderMs > 0 ? Math.min(0.14, Math.max(0.008, (now - lastRenderMs) * 0.001)) : (1.0 / 60.0);
+        const rawFrameMs = lastRenderMs > 0 ? (now - lastRenderMs) : 16.6;
+        const dtSec = lastRenderMs > 0 ? Math.min(0.14, Math.max(0.008, rawFrameMs * 0.001)) : (1.0 / 60.0);
         lastRenderMs = now;
         cursorVel *= 0.92;
         smoothCursorX += (cursorX - smoothCursorX) * 0.08;
@@ -4699,38 +4709,38 @@
 
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, chimeraTex[chimeraIdx]);
-        gl.uniform1i(gl.getUniformLocation(progChimera, "u_prev_chimera"), 0);
+        gl.uniform1i(U.chimera.u_prev_chimera, 0);
 
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, texHost);
-        gl.uniform1i(gl.getUniformLocation(progChimera, "u_host"), 1);
+        gl.uniform1i(U.chimera.u_host, 1);
 
         gl.activeTexture(gl.TEXTURE2);
         gl.bindTexture(gl.TEXTURE_2D, texDonor[0]);
-        gl.uniform1i(gl.getUniformLocation(progChimera, "u_d0"), 2);
+        gl.uniform1i(U.chimera.u_d0, 2);
 
         gl.activeTexture(gl.TEXTURE3);
         gl.bindTexture(gl.TEXTURE_2D, texDonor[1]);
-        gl.uniform1i(gl.getUniformLocation(progChimera, "u_d1"), 3);
+        gl.uniform1i(U.chimera.u_d1, 3);
 
         gl.activeTexture(gl.TEXTURE4);
         gl.bindTexture(gl.TEXTURE_2D, texDonor[2]);
-        gl.uniform1i(gl.getUniformLocation(progChimera, "u_d2"), 4);
+        gl.uniform1i(U.chimera.u_d2, 4);
 
         gl.activeTexture(gl.TEXTURE5);
         gl.bindTexture(gl.TEXTURE_2D, texDonor[3]);
-        gl.uniform1i(gl.getUniformLocation(progChimera, "u_d3"), 5);
+        gl.uniform1i(U.chimera.u_d3, 5);
 
         gl.activeTexture(gl.TEXTURE6);
         gl.bindTexture(gl.TEXTURE_2D, texCriticDelta);
-        gl.uniform1i(gl.getUniformLocation(progChimera, "u_critic_delta"), 6);
+        gl.uniform1i(U.chimera.u_critic_delta, 6);
 
-        gl.uniform2f(gl.getUniformLocation(progChimera, "u_spot"), smoothFeatX, 1.0 - smoothFeatY);
-        gl.uniform1f(gl.getUniformLocation(progChimera, "u_radius"), latestRadius);
-        gl.uniform1f(gl.getUniformLocation(progChimera, "u_critic_weight"), latestCriticWeight);
-        gl.uniform1f(gl.getUniformLocation(progChimera, "u_chimera_blend"), latestChimeraBlend);
-        gl.uniform1f(gl.getUniformLocation(progChimera, "u_dt_step"), Math.min(2.0, Math.max(0.25, dtSec * 28.0)));
-        gl.uniform1f(gl.getUniformLocation(progChimera, "u_init"), needsChimeraInit ? 1.0 : 0.0);
+        gl.uniform2f(U.chimera.u_spot, smoothFeatX, 1.0 - smoothFeatY);
+        gl.uniform1f(U.chimera.u_radius, latestRadius);
+        gl.uniform1f(U.chimera.u_critic_weight, latestCriticWeight);
+        gl.uniform1f(U.chimera.u_chimera_blend, latestChimeraBlend);
+        gl.uniform1f(U.chimera.u_dt_step, Math.min(2.0, Math.max(0.25, dtSec * 28.0)));
+        gl.uniform1f(U.chimera.u_init, needsChimeraInit ? 1.0 : 0.0);
 
         gl.bindVertexArray(quadVao);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -4767,22 +4777,22 @@
 
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, chimeraTex[1 - chimeraIdx]);
-        gl.uniform1i(gl.getUniformLocation(progAdvect, "u_prev_neural"), 0);
+        gl.uniform1i(U.advect.u_prev_neural, 0);
 
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, chimeraTex[chimeraIdx]);
-        gl.uniform1i(gl.getUniformLocation(progAdvect, "u_curr_neural"), 1);
+        gl.uniform1i(U.advect.u_curr_neural, 1);
 
         gl.activeTexture(gl.TEXTURE2);
         gl.bindTexture(gl.TEXTURE_2D, fboTex[fboIdx]);
-        gl.uniform1i(gl.getUniformLocation(progAdvect, "u_feedback"), 2);
+        gl.uniform1i(U.advect.u_feedback, 2);
 
-        gl.uniform1f(gl.getUniformLocation(progAdvect, "u_blend"), 1.0);
-        gl.uniform1f(gl.getUniformLocation(progAdvect, "u_tension"), latestTension);
-        gl.uniform1f(gl.getUniformLocation(progAdvect, "u_flow_scale"), 0.017);
-        gl.uniform1f(gl.getUniformLocation(progAdvect, "u_fbo_blend"), 0.24);
-        gl.uniform1f(gl.getUniformLocation(progAdvect, "u_edge_curl"), 1.10);
-        gl.uniform1f(gl.getUniformLocation(progAdvect, "u_brush_streak"), 0.74);
+        gl.uniform1f(U.advect.u_blend, 1.0);
+        gl.uniform1f(U.advect.u_tension, latestTension);
+        gl.uniform1f(U.advect.u_flow_scale, 0.017);
+        gl.uniform1f(U.advect.u_fbo_blend, 0.24);
+        gl.uniform1f(U.advect.u_edge_curl, 1.10);
+        gl.uniform1f(U.advect.u_brush_streak, 0.74);
         // High-confidence tear duct gate: ONLY produce a tear when exact white-sclera + tear-duct confidence >= 0.85
         const pickConfidentTearSide = (preferred) => {
           const ok0 = liveTearConf[0] >= 0.85;
@@ -4848,24 +4858,24 @@
         }
         tearAlpha *= 0.95;
 
-        gl.uniform2f(gl.getUniformLocation(progAdvect, "u_cursor"), cursorX, cursorY);
-        gl.uniform1f(gl.getUniformLocation(progAdvect, "u_cursor_vel"), cursorVel);
-        gl.uniform1f(gl.getUniformLocation(progAdvect, "u_mood"), 0.5 + 0.5 * Math.sin(now * 0.00045));
-        gl.uniform1f(gl.getUniformLocation(progAdvect, "u_time"), now * 0.001);
-        gl.uniform2f(gl.getUniformLocation(progAdvect, "u_tear_origin"), smoothTearX, smoothTearY);
-        gl.uniform1f(gl.getUniformLocation(progAdvect, "u_tear_head_y"), tearHeadY);
-        gl.uniform1f(gl.getUniformLocation(progAdvect, "u_tear_alpha"), tearAlpha);
-        gl.uniform1f(gl.getUniformLocation(progAdvect, "u_tear_dir"), tearSide === 0 ? -1.0 : 1.0);
-        gl.uniform2f(gl.getUniformLocation(progAdvect, "u_feature_pos"), smoothFeatX, smoothFeatY);
-        gl.uniform1f(gl.getUniformLocation(progAdvect, "u_feature_cycle"), smoothFeatCycle);
-        gl.uniform1f(gl.getUniformLocation(progAdvect, "u_dt"), dtSec);
-        gl.uniform4f(gl.getUniformLocation(progAdvect, "u_tear_eyes"), liveEyes[0], liveEyes[1], liveEyes[2], liveEyes[3]);
-        gl.uniform2f(gl.getUniformLocation(progAdvect, "u_mouth_pos"), smoothMouthX, smoothMouthY);
+        gl.uniform2f(U.advect.u_cursor, cursorX, cursorY);
+        gl.uniform1f(U.advect.u_cursor_vel, cursorVel);
+        gl.uniform1f(U.advect.u_mood, 0.5 + 0.5 * Math.sin(now * 0.00045));
+        gl.uniform1f(U.advect.u_time, now * 0.001);
+        gl.uniform2f(U.advect.u_tear_origin, smoothTearX, smoothTearY);
+        gl.uniform1f(U.advect.u_tear_head_y, tearHeadY);
+        gl.uniform1f(U.advect.u_tear_alpha, tearAlpha);
+        gl.uniform1f(U.advect.u_tear_dir, tearSide === 0 ? -1.0 : 1.0);
+        gl.uniform2f(U.advect.u_feature_pos, smoothFeatX, smoothFeatY);
+        gl.uniform1f(U.advect.u_feature_cycle, smoothFeatCycle);
+        gl.uniform1f(U.advect.u_dt, dtSec);
+        gl.uniform4f(U.advect.u_tear_eyes, liveEyes[0], liveEyes[1], liveEyes[2], liveEyes[3]);
+        gl.uniform2f(U.advect.u_mouth_pos, smoothMouthX, smoothMouthY);
 
         gl.bindVertexArray(quadVao);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-        // Pass 1.5: Continuous 512x512 GPU Chimera Depth Stitching & Spring-Damper Integrator (always matches live face shape)
+        // Pass 1.5: Continuous GPU Chimera Depth Stitching & Spring-Damper Integrator (always matches live face shape)
         const nextDepthState = 1 - depthStateIdx;
         gl.bindFramebuffer(gl.FRAMEBUFFER, depthStateFbo[nextDepthState]);
         gl.viewport(0, 0, PARTICLE_GRID, PARTICLE_GRID);
@@ -4875,41 +4885,41 @@
 
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, depthStateTex[depthStateIdx]);
-        gl.uniform1i(gl.getUniformLocation(progDepthSim, "u_prev_state"), 0);
+        gl.uniform1i(U.depth.u_prev_state, 0);
 
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, texDepthHost);
-        gl.uniform1i(gl.getUniformLocation(progDepthSim, "u_d_host"), 1);
+        gl.uniform1i(U.depth.u_d_host, 1);
 
         gl.activeTexture(gl.TEXTURE2);
         gl.bindTexture(gl.TEXTURE_2D, texDepthDonor[0]);
-        gl.uniform1i(gl.getUniformLocation(progDepthSim, "u_d0"), 2);
+        gl.uniform1i(U.depth.u_d0, 2);
 
         gl.activeTexture(gl.TEXTURE3);
         gl.bindTexture(gl.TEXTURE_2D, texDepthDonor[1]);
-        gl.uniform1i(gl.getUniformLocation(progDepthSim, "u_d1"), 3);
+        gl.uniform1i(U.depth.u_d1, 3);
 
         gl.activeTexture(gl.TEXTURE4);
         gl.bindTexture(gl.TEXTURE_2D, texDepthDonor[2]);
-        gl.uniform1i(gl.getUniformLocation(progDepthSim, "u_d2"), 4);
+        gl.uniform1i(U.depth.u_d2, 4);
 
         gl.activeTexture(gl.TEXTURE5);
         gl.bindTexture(gl.TEXTURE_2D, texDepthDonor[3]);
-        gl.uniform1i(gl.getUniformLocation(progDepthSim, "u_d3"), 5);
+        gl.uniform1i(U.depth.u_d3, 5);
 
         gl.activeTexture(gl.TEXTURE6);
         gl.bindTexture(gl.TEXTURE_2D, fboTex[nextIdx]);
-        gl.uniform1i(gl.getUniformLocation(progDepthSim, "u_fbo"), 6);
+        gl.uniform1i(U.depth.u_fbo, 6);
 
         gl.activeTexture(gl.TEXTURE7);
         gl.bindTexture(gl.TEXTURE_2D, fboTex[fboIdx]);
-        gl.uniform1i(gl.getUniformLocation(progDepthSim, "u_fbo_prev"), 7);
+        gl.uniform1i(U.depth.u_fbo_prev, 7);
 
-        gl.uniform2f(gl.getUniformLocation(progDepthSim, "u_spot"), smoothFeatX, smoothFeatY);
-        gl.uniform1f(gl.getUniformLocation(progDepthSim, "u_radius"), latestRadius);
-        gl.uniform1f(gl.getUniformLocation(progDepthSim, "u_chimera_blend"), latestChimeraBlend);
-        gl.uniform1f(gl.getUniformLocation(progDepthSim, "u_dt"), dtSec);
-        gl.uniform1f(gl.getUniformLocation(progDepthSim, "u_init"), needsDepthInit ? 1.0 : 0.0);
+        gl.uniform2f(U.depth.u_spot, smoothFeatX, smoothFeatY);
+        gl.uniform1f(U.depth.u_radius, latestRadius);
+        gl.uniform1f(U.depth.u_chimera_blend, latestChimeraBlend);
+        gl.uniform1f(U.depth.u_dt, dtSec);
+        gl.uniform1f(U.depth.u_init, needsDepthInit ? 1.0 : 0.0);
 
         gl.bindVertexArray(quadVao);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -4931,10 +4941,10 @@
         gl.useProgram(progTrailDecay);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, trailTex[trailIdx]);
-        gl.uniform1i(gl.getUniformLocation(progTrailDecay, "u_prev_trail"), 0);
-        const dt60 = Math.min(3.0, dtSec * 60.0);
-        gl.uniform1f(gl.getUniformLocation(progTrailDecay, "u_decay"), Math.pow(0.84, dt60));
-        gl.uniform1f(gl.getUniformLocation(progTrailDecay, "u_hdr_decay"), Math.pow(0.94, dt60));
+        gl.uniform1i(U.trail.u_prev_trail, 0);
+        const dt60 = Math.min(1.5, dtSec * 60.0);
+        gl.uniform1f(U.trail.u_decay, Math.pow(0.84, dt60));
+        gl.uniform1f(U.trail.u_hdr_decay, Math.pow(0.94, dt60));
         gl.bindVertexArray(quadVao);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
@@ -4949,15 +4959,15 @@
 
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, fboTex[nextIdx]);
-        gl.uniform1i(gl.getUniformLocation(progParticles, "u_fbo"), 0);
+        gl.uniform1i(U.part.u_fbo, 0);
 
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, depthStateTex[depthStateIdx]);
-        gl.uniform1i(gl.getUniformLocation(progParticles, "u_depth_state"), 1);
+        gl.uniform1i(U.part.u_depth_state, 1);
 
         gl.activeTexture(gl.TEXTURE2);
         gl.bindTexture(gl.TEXTURE_2D, chimeraTex[chimeraIdx]);
-        gl.uniform1i(gl.getUniformLocation(progParticles, "u_chimera"), 2);
+        gl.uniform1i(U.part.u_chimera, 2);
 
         const camAlpha = 1.0 - Math.exp(-dtSec * 10.0);
         camYaw += (targetYaw - camYaw) * camAlpha;
@@ -4969,12 +4979,12 @@
         handheldBlend += (targetHh - handheldBlend) * (1.0 - Math.exp(-dtSec * 4.0));
         const hhT = now * 0.001;
         const hhBreath = Math.sin(hhT * 1.18 + hhNoise1D(hhT * 0.14, 91.0) * 1.4);
-        const hhYaw   = hhFbm(hhT, 1.3) * 0.026 * handheldBlend;
-        const hhPitch = (hhFbm(hhT, 4.7) * 0.018 + hhBreath * 0.0045) * handheldBlend;
-        const hhZ     = (hhFbm(hhT, 8.2) * 0.026 + hhBreath * 0.012) * handheldBlend;
-        const hhRoll  = hhFbm(hhT, 12.9) * 0.012 * handheldBlend;
-        const hhPanX  = hhFbm(hhT, 17.4) * 0.020 * handheldBlend;
-        const hhPanY  = (hhFbm(hhT, 23.1) * 0.015 + hhBreath * 0.004) * handheldBlend;
+        const hhYaw   = hhFbm(hhT, 1.3) * 0.052 * handheldBlend;
+        const hhPitch = (hhFbm(hhT, 4.7) * 0.036 + hhBreath * 0.009) * handheldBlend;
+        const hhZ     = (hhFbm(hhT, 8.2) * 0.052 + hhBreath * 0.024) * handheldBlend;
+        const hhRoll  = hhFbm(hhT, 12.9) * 0.024 * handheldBlend;
+        const hhPanX  = hhFbm(hhT, 17.4) * 0.040 * handheldBlend;
+        const hhPanY  = (hhFbm(hhT, 23.1) * 0.030 + hhBreath * 0.008) * handheldBlend;
 
         // Evaluate autonomous special events (Ideas 1, 2, 6, 8)
         // Idea 1: Simultaneous Blink-to-Transform (70% faster: 106ms close + 212ms open = 318ms total)
@@ -5047,35 +5057,51 @@
         const sacX = Math.max(-0.017, Math.min(0.017, saccadeTargetX * sacAmt + microSacTargetX * microAmt));
         const sacY = Math.max(-0.014, Math.min(0.014, saccadeTargetY * sacAmt + microSacTargetY * microAmt));
 
-        gl.uniform1f(gl.getUniformLocation(progParticles, "u_time"), now * 0.001);
-        gl.uniform3f(gl.getUniformLocation(progParticles, "u_cam"), camYaw + hhYaw, camPitch + hhPitch, camZ + hhZ);
-        gl.uniform3f(gl.getUniformLocation(progParticles, "u_cam_handheld"), hhRoll, hhPanX, hhPanY);
-        gl.uniform1f(gl.getUniformLocation(progParticles, "u_aspect"), viewAspect);
-        gl.uniform2f(gl.getUniformLocation(progParticles, "u_spot"), smoothFeatX, smoothFeatY);
-        gl.uniform1f(gl.getUniformLocation(progParticles, "u_gamma"), 1.24);
-        gl.uniform1f(gl.getUniformLocation(progParticles, "u_crimson"), 0.58);
-        gl.uniform1f(gl.getUniformLocation(progParticles, "u_bone"), 0.34);
-        gl.uniform2f(gl.getUniformLocation(progParticles, "u_tear_origin"), smoothTearX, smoothTearY);
-        gl.uniform1f(gl.getUniformLocation(progParticles, "u_tear_head_y"), tearHeadY);
-        gl.uniform1f(gl.getUniformLocation(progParticles, "u_tear_alpha"), tearAlpha);
-        gl.uniform1f(gl.getUniformLocation(progParticles, "u_tear_dir"), tearSide === 0 ? -1.0 : 1.0);
+        const totYaw = camYaw + hhYaw;
+        const totPitch = camPitch + hhPitch;
+        const totCamZ = Math.max(camZ + hhZ, 1.10);
+        const cy = Math.cos(totYaw), sy = Math.sin(totYaw);
+        const cp = Math.cos(totPitch), sp = Math.sin(totPitch);
+        const cr = Math.cos(hhRoll), sr = Math.sin(hhRoll);
+        const aspSafe = Math.max(viewAspect, 0.1);
+        const aspX = aspSafe >= 1.0 ? (1.0 / aspSafe) : 1.0;
+        const aspY = aspSafe >= 1.0 ? 1.0 : aspSafe;
+        smoothIrisDepth += (liveIrisDepth - smoothIrisDepth) * (1.0 - Math.exp(-dtSec * 2.5));
+        const irisWorldZ = (smoothIrisDepth - 0.98) * 1.18 + 0.15;
+        const focalZCam = totCamZ - (irisWorldZ * cy * cp);
+
+        gl.uniform1f(U.part.u_time, now * 0.001);
+        gl.uniform3f(U.part.u_cam, totYaw, totPitch, totCamZ);
+        gl.uniform3f(U.part.u_cam_handheld, hhRoll, hhPanX, hhPanY);
+        gl.uniform4f(U.part.u_cam_trig, cy, sy, cp, sp);
+        gl.uniform4f(U.part.u_cam_hh_trig, cr, sr, aspX, aspY);
+        gl.uniform1f(U.part.u_focal_z_cam, focalZCam);
+        gl.uniform1f(U.part.u_aspect, viewAspect);
+        gl.uniform2f(U.part.u_spot, smoothFeatX, smoothFeatY);
+        gl.uniform1f(U.part.u_gamma, 1.24);
+        gl.uniform1f(U.part.u_crimson, 0.58);
+        gl.uniform1f(U.part.u_bone, 0.34);
+        gl.uniform2f(U.part.u_tear_origin, smoothTearX, smoothTearY);
+        gl.uniform1f(U.part.u_tear_head_y, tearHeadY);
+        gl.uniform1f(U.part.u_tear_alpha, tearAlpha);
+        gl.uniform1f(U.part.u_tear_dir, tearSide === 0 ? -1.0 : 1.0);
         const pAlpha = 1.0 - Math.exp(-dtSec * 3.0);
         for (let i = 0; i < 4; i++) smoothPupils[i] += (livePupils[i] - smoothPupils[i]) * pAlpha;
         for (let i = 0; i < 6; i++) smoothEyeGeom[i] += (liveEyeGeom[i] - smoothEyeGeom[i]) * pAlpha;
-        gl.uniform2f(gl.getUniformLocation(progParticles, "u_blink"), blinkL, blinkR);
-        gl.uniform1f(gl.getUniformLocation(progParticles, "u_pupil_dil"), smoothPupilDil);
-        gl.uniform1f(gl.getUniformLocation(progParticles, "u_shed"), shedProg);
-        gl.uniform4f(gl.getUniformLocation(progParticles, "u_pupils"), smoothPupils[0], smoothPupils[1], smoothPupils[2], smoothPupils[3]);
-        gl.uniform3f(gl.getUniformLocation(progParticles, "u_eye_geom_l"), smoothEyeGeom[0], smoothEyeGeom[1], smoothEyeGeom[2]);
-        gl.uniform3f(gl.getUniformLocation(progParticles, "u_eye_geom_r"), smoothEyeGeom[3], smoothEyeGeom[4], smoothEyeGeom[5]);
-        gl.uniform2f(gl.getUniformLocation(progParticles, "u_saccade"), sacX, sacY);
+        gl.uniform2f(U.part.u_blink, blinkL, blinkR);
+        gl.uniform1f(U.part.u_pupil_dil, smoothPupilDil);
+        gl.uniform1f(U.part.u_shed, shedProg);
+        gl.uniform4f(U.part.u_pupils, smoothPupils[0], smoothPupils[1], smoothPupils[2], smoothPupils[3]);
+        gl.uniform3f(U.part.u_eye_geom_l, smoothEyeGeom[0], smoothEyeGeom[1], smoothEyeGeom[2]);
+        gl.uniform3f(U.part.u_eye_geom_r, smoothEyeGeom[3], smoothEyeGeom[4], smoothEyeGeom[5]);
+        gl.uniform2f(U.part.u_saccade, sacX, sacY);
         const cmAlpha = 1.0 - Math.exp(-dtSec * 8.0);
         smoothGrayscale += ((colorMode === 1 ? 1.0 : 0.0) - smoothGrayscale) * cmAlpha;
         smoothCorneaOnly += ((colorMode === 2 ? 1.0 : 0.0) - smoothCorneaOnly) * cmAlpha;
-        gl.uniform1f(gl.getUniformLocation(progParticles, "u_cornea_only"), smoothCorneaOnly);
+        gl.uniform1f(U.part.u_cornea_only, smoothCorneaOnly);
         const irisAlpha = 1.0 - Math.exp(-dtSec * 2.2);
         for (let c = 0; c < 3; c++) smoothIrisTint[c] += (liveIrisTint[c] - smoothIrisTint[c]) * irisAlpha;
-        gl.uniform3f(gl.getUniformLocation(progParticles, "u_iris_tint"), smoothIrisTint[0], smoothIrisTint[1], smoothIrisTint[2]);
+        gl.uniform3f(U.part.u_iris_tint, smoothIrisTint[0], smoothIrisTint[1], smoothIrisTint[2]);
 
         // Detuned CRT TV Static Eyes event (every 18-30s, random 0.2-1.0s duration with crisp glitchy onset & recovery)
         if (now >= crtNextMs) {
@@ -5098,10 +5124,10 @@
             crtStatic = 0.96 + 0.04 * Math.sin(crtEl * 0.09);
           }
         }
-        gl.uniform1f(gl.getUniformLocation(progParticles, "u_crt_static"), crtStatic);
+        gl.uniform1f(U.part.u_crt_static, crtStatic);
         const crtBurstT = crtEl / 2900.0;
         const crtBurst = (crtBurstT >= 0.0 && crtBurstT <= 1.0) ? crtBurstT : 0.0;
-        gl.uniform1f(gl.getUniformLocation(progParticles, "u_crt_burst"), crtBurst);
+        gl.uniform1f(U.part.u_crt_burst, crtBurst);
 
         // Novel Idea 1: Iris Eclipse (every 32-48s: 0.9s swallow -> 0.9s obsidian hold -> 1.0s slow recede)
         if (now >= eclipseNextMs) {
@@ -5131,45 +5157,41 @@
           ignitionAmt = u * u;
         }
 
-        gl.uniform4f(gl.getUniformLocation(progParticles, "u_fx"), eclipseAmt, 0.0, 0.0, ignitionAmt);
-        gl.uniform1i(gl.getUniformLocation(progParticles, "u_frame"), blitFrame);
+        gl.uniform4f(U.part.u_fx, eclipseAmt, 0.0, 0.0, ignitionAmt);
+        gl.uniform1i(U.part.u_frame, blitFrame);
 
         gl.bindVertexArray(particleVao);
         gl.drawArrays(gl.POINTS, 0, PARTICLE_COUNT);
         gl.disable(gl.BLEND);
 
-        // Pass 2B.5: Subtle UnrealGlow (soft-knee highlight extraction + dual-radius separable Gaussian blur)
+        // Pass 2B.5: Subtle UnrealGlow (quarter-res soft-knee highlight extraction + dual-radius separable Gaussian blur)
         gl.disable(gl.DEPTH_TEST);
         gl.viewport(0, 0, bloomW, bloomH);
         gl.bindVertexArray(quadVao);
 
-        // Extract bright highlights -> bloomFbo[0]
         gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFbo[0]);
         gl.useProgram(progBloomThresh);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, trailTex[nextTrail]);
-        gl.uniform1i(gl.getUniformLocation(progBloomThresh, "u_src"), 0);
+        gl.uniform1i(U.bThresh.u_src, 0);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-        // Tight inner glow (H -> V) + wide ethereal Unreal halo (H -> V)
         gl.useProgram(progBloomBlur);
-        const uBlurSrc = gl.getUniformLocation(progBloomBlur, "u_src");
-        const uBlurDir = gl.getUniformLocation(progBloomBlur, "u_dir");
         const invBW = 1.0 / bloomW;
         const invBH = 1.0 / bloomH;
-        const radii = [1.5, 3.6];
+        const radii = [1.2, 2.6];
         for (let r = 0; r < radii.length; r++) {
           const sp = radii[r];
           gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFbo[1]);
           gl.bindTexture(gl.TEXTURE_2D, bloomTex[0]);
-          gl.uniform1i(uBlurSrc, 0);
-          gl.uniform2f(uBlurDir, invBW * sp, 0.0);
+          gl.uniform1i(U.bBlur.u_src, 0);
+          gl.uniform2f(U.bBlur.u_dir, invBW * sp, 0.0);
           gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
           gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFbo[0]);
           gl.bindTexture(gl.TEXTURE_2D, bloomTex[1]);
-          gl.uniform1i(uBlurSrc, 0);
-          gl.uniform2f(uBlurDir, 0.0, invBH * sp);
+          gl.uniform1i(U.bBlur.u_src, 0);
+          gl.uniform2f(U.bBlur.u_dir, 0.0, invBH * sp);
           gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
         }
 
@@ -5179,23 +5201,23 @@
         gl.useProgram(progBlit);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, trailTex[nextTrail]);
-        gl.uniform1i(gl.getUniformLocation(progBlit, "u_tex"), 0);
+        gl.uniform1i(U.blit.u_tex, 0);
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, bloomTex[0]);
-        gl.uniform1i(gl.getUniformLocation(progBlit, "u_bloom"), 1);
-        gl.uniform1f(gl.getUniformLocation(progBlit, "u_bloom_strength"), 0.24);
-        gl.uniform1f(gl.getUniformLocation(progBlit, "u_grayscale"), smoothGrayscale);
-        gl.uniform1f(gl.getUniformLocation(progBlit, "u_hdr_headroom"), hdrHeadroom);
+        gl.uniform1i(U.blit.u_bloom, 1);
+        gl.uniform1f(U.blit.u_bloom_strength, 0.24);
+        gl.uniform1f(U.blit.u_grayscale, smoothGrayscale);
+        gl.uniform1f(U.blit.u_hdr_headroom, hdrHeadroom);
         blitFrame = (blitFrame + 1) & 0x7fffffff;
         gl.bindVertexArray(quadVao);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
         trailIdx = nextTrail;
         fboIdx = nextIdx;
-        requestAnimationFrame(render);
+        rafId = requestAnimationFrame(render);
       }
 
-      requestAnimationFrame(render);
+      rafId = requestAnimationFrame(render);
     })();
   </script>
 </body>
