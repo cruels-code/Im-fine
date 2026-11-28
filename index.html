@@ -3686,6 +3686,43 @@
             edgeFade = 1.0;
           }
 
+          // 2b.6 Vertical Pixel-Stretch / Pixel-Sort along the top & bottom edges of BOTH portrait & left/right rain
+          {
+            float sortSign = (pos.y >= 0.0) ? 1.0 : -1.0;
+            // Fine vertical sort columns spanning the full width (portrait + left/right rain)
+            float sortColId = floor(pos.x * 165.0);
+            uint colSeed = pcg3dV(uvec3(uint(int(sortColId) + 4096), uint(sortSign > 0.0 ? 17 : 53), 101u)).x;
+            uint colSeed2 = pcg3dV(uvec3(uint(int(sortColId) + 4096), uint(sortSign > 0.0 ? 89 : 131), 211u)).x;
+            float colR1 = float(colSeed) * (1.0 / 4294967295.0);
+            float colR2 = float(colSeed2) * (1.0 / 4294967295.0);
+
+            // Organic staggered threshold along top & bottom edges (keeps eyes & mid-band 100% untouched)
+            float colThresh = 0.235 + (colR1 - 0.5) * 0.085
+                            + 0.024 * sin(sortColId * 0.11 + u_time * 0.35 + colR2 * 6.28318);
+            float sortBand = smoothstep(colThresh, colThresh + 0.16, abs(pos.y));
+            if (sortBand > 0.002) {
+              // Brightness-driven pixel sort stretching all the way to the top & bottom canvas edges
+              float lumSort = smoothstep(0.06, 0.78, lum);
+              float colLen = (0.78 + 1.10 * pow(colR1, 1.10))
+                           * (0.78 + 0.22 * sin(u_time * (0.38 + 0.52 * colR2) + colR1 * 6.28318));
+              // Distribute particles evenly along the full vertical streak to the canvas edges
+              float ribbonPos = mix(a_seed.y, lumSort, 0.38);
+              float stretchY = sortBand * colLen * (0.12 + 1.05 * ribbonPos);
+
+              // Snap X gently toward each column centerline for crisp vertical pixel-sort streaks
+              float colCenterX = (sortColId + 0.5) / 165.0;
+              float colSnap = smoothstep(0.05, 0.40, sortBand) * (0.62 + 0.32 * colR2);
+              pos.x = mix(pos.x, colCenterX, colSnap * 0.82);
+              pos.y += sortSign * stretchY;
+
+              // Keep streaks luminous all the way to the top & bottom canvas edges with a gentle outer fade
+              float tipFade = 1.0 - smoothstep(1.05, 1.95, stretchY);
+              col = clamp(col * (1.0 + sortBand * 0.28 * lumSort), 0.0, 4.0);
+              headVis = max(headVis, smoothstep(0.015, 0.12, lum) * sortBand * tipFade * (isSideRain ? 0.70 : 0.86));
+              edgeFade = mix(edgeFade, tipFade, sortBand * 0.85);
+            }
+          }
+
           // 2c. Refractive glass-like 3D teardrop & wet capillary trail rendered strictly on the 1x1 particles
           if (u_tear_alpha > 0.005) {
             float dropDist = max(0.0, u_tear_origin.y - u_tear_head_y);
@@ -4282,7 +4319,7 @@
       let latestChimeraBlend = 0.45;
 
       // Interactive 3D camera controls: drag to orbit, scroll/pinch to zoom, double-click or R to reset head-on
-      const DEFAULT_CAM_Z = 3.51; // zoomed out 1 mouse-wheel detent from 2.82
+      const DEFAULT_CAM_Z = 2.26; // zoomed in 2 mouse-wheel clicks from 3.51
       let targetYaw = 0.0, targetPitch = 0.0, targetCamZ = DEFAULT_CAM_Z;
       let camYaw = 0.0, camPitch = 0.0, camZ = DEFAULT_CAM_Z;
       let handheldBlend = 1.0;
